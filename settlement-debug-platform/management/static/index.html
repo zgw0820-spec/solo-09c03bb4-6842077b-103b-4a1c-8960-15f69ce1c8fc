@@ -43,6 +43,8 @@
   .status-running { color:var(--accent); } .status-done { color:var(--ok); }
   .status-failed { color:var(--err); } .status-paused { color:var(--warn); }
   .status-queued { color:var(--muted); }
+  .status-busy { color:var(--warn); }
+  .busy-item { color:var(--warn); font-size:12px; margin-top:6px; }
   pre.log { background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:12px;
             height:420px; overflow:auto; font:12px/1.65 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
   .lvl-INFO { color:#7dd3fc; } .lvl-DEBUG { color:var(--debug); }
@@ -95,7 +97,13 @@
       <div class="row">
         <button id="btnBatch">并发试跑</button>
         <button id="btnOne" class="secondary">单笔试跑</button>
+        <button id="btnRetryBusy" class="secondary" style="display:none">重试被拒订单</button>
       </div>
+      <div id="busyBox" class="busy-item"></div>
+      <p class="muted" style="margin:10px 0 0">
+        日志队列容量不足时该笔会立即报忙、不登记也不执行；可先恢复日志写入
+        排空积压，腾出容量后再点“重试被拒订单”。
+      </p>
     </div>
 
     <div class="panel">
@@ -103,11 +111,12 @@
       <div id="logStats" class="muted">加载中…</div>
       <div class="row" style="margin-top:10px">
         <button id="btnPauseLogs" class="secondary">暂停日志写入</button>
-        <button id="btnResumeLogs">恢复写入</button>
+        <button id="btnResumeLogs">恢复写入并排空</button>
       </div>
       <p class="muted" style="margin:10px 0 0">
         暂停期间所有记录继续排队（含 INFO），恢复后按 FIFO 落盘；
         已排队 DEBUG 在出队时重新校验窗口资格，不合格即丢弃。
+        队列积压满时新单会被拒绝，页面会标出被拒订单，恢复排空后可重试。
       </p>
     </div>
   </div>
@@ -208,18 +217,51 @@ $("btnClose").onclick = async () => {
 };
 
 // ------------------------------------------------------------ 试跑
+let busyOrders = [];   // 因日志积压被拒、可重试的订单号
 function parseOrders() {
   return $("batchOrders").value.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean);
+}
+function renderBusy() {
+  const box = $("busyBox");
+  $("btnRetryBusy").style.display = busyOrders.length ? "" : "none";
+  box.textContent = busyOrders.length
+    ? `因日志队列积压被拒（未登记、未执行）：${busyOrders.join(", ")}`
+    : "";
+}
+async function runBatch(ids) {
+  const r = await post("/api/settle/batch", {order_ids: ids, simulate_timeout: $("simTimeout").checked});
+  const ok = r.accepted !== undefined ? r.accepted : r.results.filter(x => x.request_id).length;
+  const busy = r.results.filter(x => x.busy).map(x => x.order_id);
+  busyOrders = busy;
+  renderBusy();
+  if (busy.length) {
+    toast(`已接单 ${ok}/${ids.length} 笔；${busy.length} 笔因日志积压被拒（可恢复写入后重试）`, true);
+  } else {
+    toast(`已并发发起 ${ok}/${ids.length} 笔结算`);
+  }
+  // 被拒订单不在请求列表中出现，用黄色行标明原因
+  const rejected = r.results.filter(x => !x.request_id);
+  rejectedRows = rejected.map(x => ({
+    order_id: x.order_id,
+    reason: x.busy ? "因日志积压被拒（未登记、未执行，可重试）"
+                   : (typeof x.error === "string" ? x.error : JSON.stringify(x.error)),
+  }));
+  refreshRequests(); refreshLogStats();
 }
 $("btnBatch").onclick = async () => {
   const ids = parseOrders();
   if (!ids.length) return toast("请填写至少一个订单号", true);
+  try { await runBatch(ids); }
+  catch (e) { toast("试跑失败：" + e.message, true); }
+};
+$("btnRetryBusy").onclick = async () => {
+  const ids = busyOrders.slice();
+  if (!ids.length) return;
   try {
-    const r = await post("/api/settle/batch", {order_ids: ids, simulate_timeout: $("simTimeout").checked});
-    const ok = r.results.filter(x => x.request_id).length;
-    toast(`已并发发起 ${ok}/${ids.length} 笔结算`);
-    refreshRequests();
-  } catch (e) { toast("试跑失败：" + e.message, true); }
+    // 先确保写入已恢复，让积压排空、腾出容量
+    await post("/api/logs/resume").catch(() => {});
+    await runBatch(ids);
+  } catch (e) { toast("重试失败：" + e.message, true); }
 };
 $("btnOne").onclick = async () => {
   const ids = parseOrders();
@@ -229,14 +271,18 @@ $("btnOne").onclick = async () => {
     toast(`已发起单笔请求 ${r.request_id}`);
     selectedReq = r.request_id;
     refreshRequests();
-  } catch (e) { toast("试跑失败：" + e.message, true); }
+  } catch (e) {
+    const msg = /log_queue_busy|容量不足/.test(e.message)
+      ? "日志队列积压，本笔未接单、未执行；请恢复写入排空后重试"
+      : "试跑失败：" + e.message;
+    toast(msg, true);
+  }
 };
-
 // ------------------------------------------------------------ 请求列表
+let rejectedRows = [];   // 最近一次试跑中被拒的订单（不在请求列表中）
 function renderRequests(items) {
   const tb = $("reqBody");
-  if (!items.length) { tb.innerHTML = '<tr><td colspan="8" class="muted">暂无请求</td></tr>'; return; }
-  tb.innerHTML = items.map(r => `
+  const rows = items.map(r => `
     <tr data-rid="${r.request_id}" class="${r.request_id===selectedReq?'sel':''}">
       <td><code>${r.request_id}</code></td>
       <td>${r.order_id}</td>
@@ -250,11 +296,34 @@ function renderRequests(items) {
           ? `<button class="mini" onclick="act('${r.request_id}','resume')">恢复</button>`
           : `<button class="mini secondary" onclick="act('${r.request_id}','pause')">暂停</button>`}
       </td>
-    </tr>`).join("");
+    </tr>`);
+  const rej = rejectedRows.map(x => `
+    <tr class="rejected-row">
+      <td><span class="muted">—（未登记）</span></td>
+      <td>${x.order_id}</td>
+      <td class="status-busy">被拒</td>
+      <td colspan="4" class="busy-item">${x.reason}</td>
+      <td><button class="mini" onclick="retryOne('${x.order_id}')">重试</button></td>
+    </tr>`);
+  tb.innerHTML = rows.concat(rej).join("") ||
+    '<tr><td colspan="8" class="muted">暂无请求</td></tr>';
   tb.querySelectorAll("tr[data-rid]").forEach(tr => {
     tr.onclick = () => { selectedReq = tr.dataset.rid; $("reqIdInput").value = selectedReq; viewLog(); };
   });
 }
+window.retryOne = async (oid) => {
+  try {
+    await post("/api/logs/resume").catch(() => {});
+    const r = await post("/api/settle", {order_id: oid, simulate_timeout: $("simTimeout").checked});
+    toast(`已发起请求 ${r.request_id}`);
+    rejectedRows = rejectedRows.filter(x => x.order_id !== oid);
+    busyOrders = busyOrders.filter(x => x !== oid);
+    renderBusy();
+    refreshRequests();
+  } catch (e) {
+    toast("重试仍被拒：" + e.message, true);
+  }
+};
 async function refreshRequests() {
   try { renderRequests((await api("/api/requests")).requests); } catch (e) {}
 }
@@ -271,15 +340,17 @@ async function refreshLogStats() {
       <div class="kv">
         <span class="k">写入状态</span><span>${s.write_paused ? '<span class="pill expired">已暂停</span>' : '<span class="pill active">写入中</span>'}</span>
         <span class="k">队列深度</span><span>${s.queue_depth} / ${s.queue_capacity}</span>
+        <span class="k">可用容量</span><span>${s.available_slots}（单笔需 ${s.slots_per_request}）</span>
+        <span class="k">已预留</span><span>${s.reserved_slots}（${s.active_reservations} 笔在途）</span>
         <span class="k">累计入队</span><span>${s.total_enqueued}</span>
         <span class="k">累计落盘</span><span>${s.total_written}</span>
         <span class="k">DEBUG 丢弃</span><span>${s.total_debug_dropped}</span>
+        <span class="k">因忙拒绝</span><span>${s.total_busy_rejected}</span>
       </div>`;
   } catch (e) {}
 }
 $("btnPauseLogs").onclick = async () => { try { await post("/api/logs/pause"); toast("日志写入已暂停，记录继续排队"); refreshLogStats(); } catch(e){toast(e.message,true);} };
 $("btnResumeLogs").onclick = async () => { try { await post("/api/logs/resume"); toast("日志写入已恢复，积压记录开始落盘"); refreshLogStats(); } catch(e){toast(e.message,true);} };
-
 // ------------------------------------------------------------ 日志查看
 function colorize(text) {
   const esc = (s) => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));

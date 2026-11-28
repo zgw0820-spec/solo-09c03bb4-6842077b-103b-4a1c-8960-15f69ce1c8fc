@@ -1,0 +1,48 @@
+# 小队列配置：便于在网页上复现“日志积压 → 新单被拒 → 恢复排空 → 重试”。
+#
+#   docker compose -f docker-compose.small-queue.yml up --build
+#   控制台：http://localhost:8081
+#
+# 队列上限 24、单笔结算预留 10 个必写槽位，因此同一时刻最多 2 笔在途
+# （2×10 个预留）；再叠加积压的 DEBUG/页面事件就可能触发 503 报忙。
+# 与 docker-compose.yml 使用不同的宿主端口和数据目录，可并行启动。
+services:
+  settlement:
+    build:
+      context: .
+      dockerfile: Dockerfile.settlement
+    container_name: sdp-settlement-small
+    environment:
+      LOG_DIR: /data/logs
+      SETTLE_WORKERS: "4"
+      # 日志队列总条数上限（小队列，便于网页试跑复现积压拒绝）
+      LOG_MAX_QUEUE: "24"
+    volumes:
+      - ./data/logs-small:/data/logs
+    ports:
+      - "8100:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  management:
+    build:
+      context: .
+      dockerfile: Dockerfile.management
+    container_name: sdp-management-small
+    depends_on:
+      settlement:
+        condition: service_healthy
+    environment:
+      SETTLEMENT_BASE: http://settlement:8000
+    ports:
+      - "8081:8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

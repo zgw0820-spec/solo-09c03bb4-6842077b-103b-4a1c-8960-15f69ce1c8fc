@@ -66,7 +66,7 @@ def start(name: str, module: str, port: int, env: dict) -> subprocess.Popen:
 def main() -> int:
     log_dir = tempfile.mkdtemp(prefix="sdp-e2e-logs-")
     settlement = start("settlement", "settlement.app.main:app", SETTLE_PORT,
-                       {"LOG_DIR": log_dir, "SETTLE_WORKERS": "8"})
+                       {"LOG_DIR": log_dir, "SETTLE_WORKERS": "8", "LOG_MAX_QUEUE": "60"})
     management = None
     try:
         if not wait_health(SETTLE_PORT, "settlement"):
@@ -75,7 +75,7 @@ def main() -> int:
 
         # ------------------------------------------------ 1. 先开窗口、发起一笔结算，再启动管理服务
         _, win = http("POST", f"http://127.0.0.1:{SETTLE_PORT}/api/debug/window",
-                      {"order_id": "ORD-E2E", "duration_seconds": 45, "reason": "e2e"})
+                      {"order_id": "ORD-E2E", "duration_seconds": 120, "reason": "e2e"})
         _, req = http("POST", f"http://127.0.0.1:{SETTLE_PORT}/api/settle",
                       {"order_id": "ORD-E2E"})
         check("1.1 结算服务直连可接单", req["request_id"].startswith("req-"))
@@ -145,7 +145,7 @@ def main() -> int:
         _, win_still = http("GET", f"http://127.0.0.1:{SETTLE_PORT}/api/debug/window")
         check("3.4 窗口在结算进程内继续按原时间倒计时",
               win_still["window"] is not None and win_still["window"]["window_id"] == win["window_id"]
-              and win_still["window"]["remaining_seconds"] < 45)
+              and win_still["window"]["remaining_seconds"] < 120)
 
         # ------------------------------------------------ 4. 重启管理服务：状态重新可见
         print("--- 重启管理服务")
@@ -184,6 +184,100 @@ def main() -> int:
             time.sleep(0.3)
         check("5.4 恢复后积压 INFO 全部落盘", content3.count("INFO") >= 6,
               f"INFO={content3.count('INFO')}")
+
+        # ------------------------------------------------ 6. 暂停写盘期间完成成功单：
+        # 恢复排空后收单/步骤/结果齐全且顺序正确
+        print("--- 暂停写盘期间完成的成功单，恢复排空后检查日志完整性")
+        _, w6 = http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/window",
+                     {"order_id": "ORD-PAUSE-OK", "duration_seconds": 60, "reason": "e2e-6"})
+        http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/logs/pause")
+        _, req6 = http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/settle",
+                       {"order_id": "ORD-PAUSE-OK"})
+        deadline = time.time() + 20
+        meta6 = {}
+        while time.time() < deadline:
+            _, meta6 = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/requests/{req6['request_id']}")
+            if meta6["status"] in ("done", "failed"):
+                break
+            time.sleep(0.2)
+        check("6.1 暂停写盘时已接单结算仍跑完", meta6["status"] == "done")
+        _, paused_stats = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/logs/stats")
+        check("6.2 此时日志仍在暂停且队列有积压",
+              paused_stats["write_paused"] is True and paused_stats["queue_depth"] > 0)
+        http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/logs/resume")
+        deadline = time.time() + 15
+        content6 = ""
+        while time.time() < deadline:
+            _, l6 = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/requests/{req6['request_id']}/logs")
+            content6 = l6["content"]
+            if "结算成功" in content6 and "步骤 5/5" in content6:
+                break
+            time.sleep(0.2)
+        check("6.3 恢复排空后收单日志存在", "收到结算请求" in content6)
+        check("6.4 恢复排空后 5 个步骤日志齐全",
+              sum(1 for ln in content6.splitlines() if "步骤 " in ln and "/5 完成" in ln) == 5,
+              f"步骤行={sum(1 for ln in content6.splitlines() if '步骤 ' in ln and '/5 完成' in ln)}")
+        check("6.5 恢复排空后成功结果日志存在", "结算成功" in content6)
+        markers = ["收到结算请求", "请求开始处理", "开始结算",
+                   "步骤 1/5", "步骤 2/5", "步骤 3/5", "步骤 4/5", "步骤 5/5", "结算成功"]
+        pos = []
+        for mk in markers:
+            for i, ln in enumerate(content6.splitlines()):
+                if mk in ln and " DEBUG " not in ln:
+                    pos.append(i)
+                    break
+        check("6.6 收单/步骤/结果按原顺序落盘",
+              len(pos) == len(markers) and pos == sorted(pos), f"positions={pos}")
+
+        # ------------------------------------------------ 7. 小队列：积压时新单被拒且页面可标记
+        print("--- 小队列容量：积压时新单 503，恢复排空后可重试")
+        # 恢复写入并排空当前队列
+        http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/logs/resume")
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            _, st = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/logs/stats")
+            if st["queue_depth"] == 0:
+                break
+            time.sleep(0.2)
+        capacity = st["queue_capacity"]
+        slots = st["slots_per_request"]
+        # 暂停写盘，用页面可触发的系统事件把队列填到只剩不足一笔的容量。
+        # 管理服务接口不多带参数，这里借 /api/settle 前的“填写队列”步骤：
+        # 直接经结算服务写 system.log 事件（不占结算预留），模拟页面事件积压。
+        http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/logs/pause")
+        fill = capacity - slots + 1
+        for i in range(fill):
+            _, win_fill = http("POST",
+                               f"http://127.0.0.1:{SETTLE_PORT}/api/debug/window",
+                               {"order_id": f"ORD-FILL-{i}", "duration_seconds": 5})
+        _, st_fill = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/logs/stats")
+        check("7.0 已把队列填到不足一笔容量",
+              st_fill["available_slots"] < slots,
+              f"available={st_fill['available_slots']} slots={slots}")
+        _, batch_busy = http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/settle/batch",
+                             {"order_ids": ["ORD-BUSY-1", "ORD-BUSY-2"], "simulate_timeout": False})
+        busy = [r for r in batch_busy["results"] if r.get("busy")]
+        check("7.1 容量不足时批量试跑标出被拒订单", len(busy) >= 1, str(batch_busy))
+        check("7.2 被拒订单未登记（无 request_id）",
+              all(r["request_id"] is None for r in busy))
+        _, reqs_now = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/requests")
+        check("7.3 被拒订单不出现在请求列表",
+              not any(r["order_id"] in ("ORD-BUSY-1", "ORD-BUSY-2") for r in reqs_now["requests"]))
+        # 队列满时仍可恢复写入；排空后重试成功
+        _, resumed = http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/logs/resume")
+        check("7.4 队列满时仍可恢复写盘", resumed["write_paused"] is False)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            _, st2 = http("GET", f"http://127.0.0.1:{MGMT_PORT}/api/logs/stats")
+            if st2["queue_depth"] == 0:
+                break
+            time.sleep(0.2)
+        check("7.5 恢复后积压排空", st2["queue_depth"] == 0)
+        _, retry = http("POST", f"http://127.0.0.1:{MGMT_PORT}/api/settle/batch",
+                        {"order_ids": ["ORD-BUSY-1", "ORD-BUSY-2"], "simulate_timeout": False})
+        check("7.6 腾出容量后重试被接单",
+              retry["accepted"] == 2 and all(x["request_id"] for x in retry["results"]),
+              str(retry))
 
     finally:
         for proc in (management, settlement):

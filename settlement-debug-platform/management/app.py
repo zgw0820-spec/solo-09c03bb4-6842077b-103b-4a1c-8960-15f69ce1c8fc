@@ -96,23 +96,54 @@ async def settle(body: SettleBody):
 
 @app.post("/api/settle/batch")
 async def settle_batch(body: BatchSettleBody):
-    """并发试跑：同时向结算服务发起多笔请求。"""
+    """并发试跑：同时向结算服务发起多笔请求。
+
+    因日志队列积压被拒（503）的订单会单独标记 busy=true 且附可重试提示，
+    页面据此高亮；其余订单照常发起。页面可先暂停/恢复写入腾出容量后重试。
+    """
     import asyncio
 
     async def _one(order_id: str):
         try:
-            return await _proxy(
+            result = await _proxy(
                 "POST",
                 "/api/settle",
                 json={"order_id": order_id, "simulate_timeout": body.simulate_timeout},
             )
+            result = dict(result)
+            result.setdefault("order_id", order_id)
+            result["busy"] = False
+            return result
         except HTTPException as exc:
-            return {"request_id": None, "order_id": order_id, "error": exc.detail}
+            # 管理服务抛出 HTTPException 时，FastAPI 会把 detail 再包进
+            # {"detail": ...}；这里统一解包，busy 判定同时兼容两种形态。
+            detail = exc.detail
+            if isinstance(detail, dict) and "detail" in detail and len(detail) == 1:
+                detail = detail["detail"]
+            busy = (
+                exc.status_code == 503
+                and isinstance(detail, dict)
+                and detail.get("code") == "log_queue_busy"
+            )
+            return {
+                "request_id": None,
+                "order_id": order_id,
+                "error": detail,
+                "busy": busy,
+                "status_code": exc.status_code,
+                "retryable": busy,
+            }
 
     results = await asyncio.gather(
         *[_one(oid.strip()) for oid in body.order_ids if oid.strip()]
     )
-    return {"results": list(results)}
+    accepted = sum(1 for r in results if r.get("request_id"))
+    rejected_busy = sum(1 for r in results if r.get("busy"))
+    return {
+        "results": list(results),
+        "accepted": accepted,
+        "rejected_busy": rejected_busy,
+    }
 
 
 @app.get("/api/requests")

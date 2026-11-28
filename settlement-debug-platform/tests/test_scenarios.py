@@ -245,6 +245,142 @@ def main() -> int:
         except ValueError:
             check("9.3 路径穿越被拦截", True)
 
+        # ---------------------------- 场景 10：暂停写盘 → 恢复排空后成功单日志完整
+        print("\n=== 场景 10：暂停写盘期间完成的成功单，恢复排空后日志完整有序 ===")
+        client.post("/api/logs/pause")
+        client.post("/api/debug/window", json={
+            "order_id": "ORD-L", "duration_seconds": 60})
+        r_l = client.post("/api/settle", json={"order_id": "ORD-L"}).json()
+        meta_l = wait_status(client, r_l["request_id"], {"done"})
+        check("10.1 暂停写盘时已接单结算仍能跑完", meta_l["status"] == "done")
+        check("10.2 暂停写盘期间不带日志写入阻塞结算",
+              client.get("/api/logs/stats").json()["write_paused"] is True)
+        # 恢复并排空
+        client.post("/api/logs/resume")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if client.get("/api/logs/stats").json()["queue_depth"] == 0:
+                break
+            time.sleep(0.05)
+        meta_l = client.get(f"/api/requests/{r_l['request_id']}").json()
+        log_l = client.get(f"/api/requests/{r_l['request_id']}/logs").json()["content"]
+        lines_l = log_l.splitlines()
+        check("10.3 恢复排空后收单日志存在",
+              any("收到结算请求" in ln for ln in lines_l))
+        check("10.4 恢复排空后五个步骤日志齐全",
+              sum(1 for ln in lines_l if "步骤 " in ln and "/5 完成" in ln) == 5,
+              f"步骤行={sum(1 for ln in lines_l if '步骤 ' in ln and '/5 完成' in ln)}")
+        check("10.5 恢复排空后成功结果日志存在",
+              any("结算成功" in ln for ln in lines_l))
+        check("10.6 窗口仍有效时 DEBUG 也落盘",
+              level_counts(log_l).get("DEBUG", 0) > 0)
+        # 顺序：收单 → 开始处理 → 开始结算 → 步骤 1..5 → 成功结果
+        markers = [
+            "收到结算请求",
+            "请求开始处理",
+            "开始结算",
+            "步骤 1/5", "步骤 2/5", "步骤 3/5", "步骤 4/5", "步骤 5/5",
+            "结算成功",
+        ]
+        positions = []
+        for marker in markers:
+            for idx, ln in enumerate(lines_l):
+                if marker in ln and "DEBUG" not in ln.split()[2]:
+                    positions.append(idx)
+                    break
+        check("10.7 收单/步骤/结果按原顺序落盘",
+              len(positions) == len(markers) and positions == sorted(positions),
+              f"positions={positions}")
+
+        # ---------------------------- 场景 11：容量不足立即报忙，不登记不执行
+        print("\n=== 场景 11：日志容量不足立即报忙且不登记、不执行 ===")
+        # 用独立管线构造极小队列，直接验证接单预留语义
+        from settlement.app.logging_pipeline import LogPipeline
+        from settlement.app.state import RequestRegistry, WindowRegistry
+
+        tiny = LogPipeline(
+            tempfile.mkdtemp(prefix="sdp-tiny-logs-"),
+            WindowRegistry(), RequestRegistry(), max_queue=12,
+        )
+        check("11.1 剩余容量足够一笔时接单",
+              tiny.try_reserve("req-T1") is True)
+        check("11.2 一笔预留后剩余容量不足以接第二笔时立即拒绝",
+              tiny.try_reserve("req-T2") is False)
+        check("11.3 被拒请求不占用预留",
+              tiny.stats()["active_reservations"] == 1)
+        # 模拟 8 条必写已入队、预留耗尽后，另一笔仍应因剩余容量不足被拒
+        for i in range(10):
+            tiny.emit("INFO", "req-T1", "ORD-T", f"必写 {i}", required=True)
+        tiny.release("req-T1")
+        check("11.4 队列占用达上限后新单被拒", tiny.try_reserve("req-T3") is False)
+        # 清空后才能再接
+        tiny2 = LogPipeline(
+            tempfile.mkdtemp(prefix="sdp-tiny2-logs-"),
+            WindowRegistry(), RequestRegistry(), max_queue=12,
+        )
+        tiny2.try_reserve("req-U1")
+        for i in range(10):
+            tiny2.emit("INFO", "req-U1", "ORD-U", f"x{i}", required=True)
+        # 用不占预留的系统级 INFO 合法填满剩余 2 个槽位
+        for i in range(2):
+            tiny2.emit("INFO", "-", "ORD-SYS", f"fill {i}")
+        check("11.5 预留耗尽且队列满时 DEBUG 入队失败（可丢弃）",
+              tiny2.emit("DEBUG", "req-U1", "ORD-U", "dbg") is False)
+        check("11.6 队列总条数不超过上限",
+              tiny2.stats()["queue_depth"] <= tiny2.stats()["queue_capacity"])
+
+        # HTTP 层：暂停写盘把队列填满后新单返回 503 且不登记
+        from settlement.app import main as settle_main2
+        real_pipeline = settle_main2.pipeline
+        saved_capacity = real_pipeline._max_queue
+        saved_slots = real_pipeline._slots_per_request
+        real_pipeline._max_queue = 12
+        real_pipeline._slots_per_request = 10
+        try:
+            client.post("/api/logs/pause")
+            # 占满队列（不含必写预留余量）
+            for i in range(2):
+                real_pipeline.emit("INFO", "-", "ORD-SYS", f"fill {i}")
+            # 剩余容量 12-2=10，恰好够一笔；再占 1 条后只剩 9，需报忙
+            real_pipeline.emit("INFO", "-", "ORD-SYS", "fill 3")
+            before_ids = {r["request_id"] for r in client.get("/api/requests").json()["requests"]}
+            resp = client.post("/api/settle", json={"order_id": "ORD-BUSY"})
+            after_ids = {r["request_id"] for r in client.get("/api/requests").json()["requests"]}
+            check("11.7 容量不足时 HTTP 返回 503", resp.status_code == 503, str(resp.status_code))
+            body = resp.json().get("detail", {})
+            check("11.8 响应标明可重试的队列繁忙",
+                  isinstance(body, dict) and body.get("code") == "log_queue_busy"
+                  and body.get("retryable") is True, str(body))
+            check("11.9 被拒请求未登记", after_ids == before_ids)
+            check("11.10 被拒请求未执行（无对应日志文件）",
+                  not any("ORD-BUSY" in r["order_id"] for r in
+                          client.get("/api/requests").json()["requests"]))
+        finally:
+            client.post("/api/logs/resume")
+            real_pipeline._max_queue = saved_capacity
+            real_pipeline._slots_per_request = saved_slots
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if client.get("/api/logs/stats").json()["queue_depth"] == 0:
+                    break
+                time.sleep(0.05)
+
+        # ---------------------------- 场景 12：积压时 DEBUG 可舍弃，INFO 优先级更高
+        print("\n=== 场景 12：积压时 DEBUG 可舍弃、总条数受上限约束 ===")
+        mini = LogPipeline(
+            tempfile.mkdtemp(prefix="sdp-mini-logs-"),
+            WindowRegistry(), RequestRegistry(), max_queue=12,
+            slots_per_request=12,
+        )
+        mini.try_reserve("req-V1")
+        for i in range(12):
+            mini.emit("INFO", "req-V1", "ORD-V", f"必写 {i}", required=True)
+        check("12.1 队列已满时 DEBUG 被舍弃",
+              mini.emit("DEBUG", "req-V1", "ORD-V", "dbg") is False)
+        check("12.2 DEBUG 舍弃计入统计", mini.stats()["total_debug_dropped"] >= 1)
+        check("12.3 队列深度仍在上限内",
+              mini.stats()["queue_depth"] <= 12)
+
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n================ 测试结果：{passed}/{len(results)} 通过 ================")
     for name, ok, detail in results:

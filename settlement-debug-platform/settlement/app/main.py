@@ -25,6 +25,8 @@ from .worker import run_settlement
 
 LOG_DIR = os.environ.get("LOG_DIR", "/data/logs")
 MAX_WORKERS = int(os.environ.get("SETTLE_WORKERS", "16"))
+# 日志队列总条数上限（含已为在途结算预留的必写槽位）
+MAX_LOG_QUEUE = int(os.environ.get("LOG_MAX_QUEUE", "10000"))
 
 windows = WindowRegistry()
 requests_reg = RequestRegistry()
@@ -39,7 +41,7 @@ async def lifespan(app: FastAPI):
     global pipeline, executor
     from .logging_pipeline import LogPipeline
 
-    pipeline = LogPipeline(LOG_DIR, windows, requests_reg)
+    pipeline = LogPipeline(LOG_DIR, windows, requests_reg, max_queue=MAX_LOG_QUEUE)
     pipeline.start()
     executor = ThreadPoolExecutor(
         max_workers=MAX_WORKERS, thread_name_prefix="settle"
@@ -99,7 +101,24 @@ def close_window():
 # ----------------------------------------------------------------------- 结算
 @app.post("/api/settle")
 def create_settlement(body: SettleRequest):
+    """接单：先为本笔结算的必写日志预留容量，预留失败立即报忙。
+
+    容量不足时该请求不生成请求号、不登记、不提交执行，避免出现
+    “已接单却缺步骤/缺结果”的日志。
+    """
     request_id = f"req-{uuid.uuid4().hex[:12]}"
+    if not pipeline.try_reserve(request_id):
+        pipeline.note_busy_rejected()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "log_queue_busy",
+                "message": "日志队列容量不足，请求未接单、未执行，请稍后重试",
+                "request_id": request_id,
+                "retryable": True,
+            },
+        )
+
     record = RequestRecord(
         request_id=request_id,
         order_id=body.order_id,
@@ -108,9 +127,9 @@ def create_settlement(body: SettleRequest):
     )
     requests_reg.add(record)
     logger = RequestLogger(pipeline, request_id, body.order_id)
-    pipeline.emit(
-        "INFO", request_id, body.order_id,
-        f"收到结算请求 order={body.order_id} simulate_timeout={body.simulate_timeout}",
+    # 收单日志属于必写记录，使用预留槽位
+    logger.info(
+        f"收到结算请求 order={body.order_id} simulate_timeout={body.simulate_timeout}"
     )
 
     def _job():
@@ -122,9 +141,29 @@ def create_settlement(body: SettleRequest):
                 record.error = repr(exc)
                 record.finished_at = time.time()
             logger.error(f"结算线程异常：{exc!r}")
+        finally:
+            # 执行结束归还剩余预留槽位
+            pipeline.release(request_id)
 
     assert executor is not None
-    executor.submit(_job)
+    try:
+        executor.submit(_job)
+    except RuntimeError as exc:
+        # 服务正在关停、执行器已关闭：撤回登记与预留，避免槽位泄漏
+        pipeline.release(request_id)
+        with record.lock:
+            record.status = RequestStatus.FAILED
+            record.error = f"executor closed: {exc!r}"
+            record.finished_at = time.time()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "service_shutting_down",
+                "message": "结算服务正在关停，请求未执行",
+                "request_id": request_id,
+                "retryable": True,
+            },
+        ) from exc
     return record.to_dict()
 
 
@@ -148,7 +187,11 @@ def pause_request(request_id: str):
     if record is None:
         raise HTTPException(status_code=404, detail="request not found")
     record.pause_event.set()
-    pipeline.emit("INFO", request_id, record.order_id, "请求已被值班员手动暂停")
+    # 值班操作反馈属于辅助 INFO，不占用结算步骤/结果的必写预留
+    pipeline.emit(
+        "INFO", request_id, record.order_id,
+        "请求已被值班员手动暂停", required=False,
+    )
     return record.to_dict()
 
 
@@ -158,7 +201,10 @@ def resume_request(request_id: str):
     if record is None:
         raise HTTPException(status_code=404, detail="request not found")
     record.pause_event.clear()
-    pipeline.emit("INFO", request_id, record.order_id, "请求已恢复处理")
+    pipeline.emit(
+        "INFO", request_id, record.order_id,
+        "请求已恢复处理", required=False,
+    )
     return record.to_dict()
 
 
