@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>结算接口排障控制台</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --ok: #34d399;
+    --warn: #fbbf24; --err: #f87171; --debug: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:14px 22px; background:var(--panel); border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:14px; }
+  header h1 { font-size:17px; margin:0; }
+  .layout { display:grid; grid-template-columns: 380px 1fr; gap:16px; padding:16px 22px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .panel h2 { font-size:14px; margin:0 0 12px; color:var(--accent); letter-spacing:.5px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input[type=text], input[type=number], textarea {
+    width:100%; background:var(--panel2); border:1px solid var(--line); color:var(--text);
+    border-radius:7px; padding:8px 10px; font-size:13px; outline:none; }
+  input:focus, textarea:focus { border-color:var(--accent); }
+  button { background:var(--accent); color:#082f49; border:0; border-radius:7px; padding:8px 14px;
+           font-weight:600; cursor:pointer; font-size:13px; }
+  button.secondary { background:var(--panel2); color:var(--text); border:1px solid var(--line); }
+  button.danger { background:var(--err); color:#450a0a; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row > * { flex:1; }
+  .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .pill.active { background:rgba(52,211,153,.15); color:var(--ok); }
+  .pill.expired { background:rgba(148,163,184,.15); color:var(--muted); }
+  .kv { display:grid; grid-template-columns: 96px 1fr; gap:4px 10px; font-size:13px; }
+  .kv .k { color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; position:sticky; top:0; background:var(--panel); }
+  tr.sel { background:rgba(56,189,248,.12); }
+  .status-running { color:var(--accent); } .status-done { color:var(--ok); }
+  .status-failed { color:var(--err); } .status-paused { color:var(--warn); }
+  .status-queued { color:var(--muted); }
+  pre.log { background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:12px;
+            height:420px; overflow:auto; font:12px/1.65 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
+  .lvl-INFO { color:#7dd3fc; } .lvl-DEBUG { color:var(--debug); }
+  .lvl-WARNING { color:var(--warn); } .lvl-ERROR { color:var(--err); }
+  .muted { color:var(--muted); font-size:12px; }
+  .toast { position:fixed; right:20px; bottom:20px; background:var(--panel2); border:1px solid var(--line);
+           padding:10px 16px; border-radius:8px; opacity:0; transition:opacity .25s; max-width:380px; }
+  .toast.show { opacity:1; } .toast.err { border-color:var(--err); }
+  .check { display:flex; align-items:center; gap:6px; margin:8px 0; color:var(--muted); font-size:12px; }
+  .check input { width:auto; }
+  .mini { padding:4px 9px; font-size:12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  code { background:var(--panel2); padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🔧 结算接口排障控制台</h1>
+  <span id="health" class="pill expired">检测中…</span>
+  <span class="muted" style="margin-left:auto">调试窗口与日志状态由结算服务维护，关闭/重启本页不影响结算与窗口倒计时</span>
+</header>
+
+<div class="layout">
+  <!-- ================ 左栏 ================ -->
+  <div>
+    <div class="panel">
+      <h2>① 临时 DEBUG 窗口</h2>
+      <label>目标订单号</label>
+      <input type="text" id="orderId" placeholder="例如 ORD-20261128-001" value="ORD-TARGET-001" />
+      <label>窗口时长（秒，1–86400）</label>
+      <input type="number" id="duration" value="60" min="1" max="86400" />
+      <label>备注（可选）</label>
+      <input type="text" id="reason" placeholder="例如：值班追单 超时排查" />
+      <div class="row" style="margin-top:12px">
+        <button id="btnOpen">开启 / 切换窗口</button>
+        <button id="btnClose" class="danger secondary">关闭调试</button>
+      </div>
+      <p class="muted" style="margin:10px 0 0">
+        仅窗口<strong>内开始</strong>且订单号匹配的请求可写 DEBUG；
+        切换订单会立即作废旧窗口，在途请求排队中的 DEBUG 将被丢弃。
+      </p>
+      <div id="windowBox" style="margin-top:12px"></div>
+    </div>
+
+    <div class="panel">
+      <h2>② 并发试跑结算</h2>
+      <label>样例订单号（多个用逗号或换行分隔，将并发发起）</label>
+      <textarea id="batchOrders" rows="3">ORD-TARGET-001, ORD-TARGET-001, ORD-OTHER-999</textarea>
+      <div class="check"><input type="checkbox" id="simTimeout" /> 模拟支付渠道偶发超时（其中一笔会在预授权步骤失败）</div>
+      <div class="row">
+        <button id="btnBatch">并发试跑</button>
+        <button id="btnOne" class="secondary">单笔试跑</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>③ 日志写入管线</h2>
+      <div id="logStats" class="muted">加载中…</div>
+      <div class="row" style="margin-top:10px">
+        <button id="btnPauseLogs" class="secondary">暂停日志写入</button>
+        <button id="btnResumeLogs">恢复写入</button>
+      </div>
+      <p class="muted" style="margin:10px 0 0">
+        暂停期间所有记录继续排队（含 INFO），恢复后按 FIFO 落盘；
+        已排队 DEBUG 在出队时重新校验窗口资格，不合格即丢弃。
+      </p>
+    </div>
+  </div>
+
+  <!-- ================ 右栏 ================ -->
+  <div>
+    <div class="panel">
+      <h2>④ 请求列表（点击行查看该请求实际落盘日志）</h2>
+      <div style="max-height:300px; overflow:auto">
+        <table>
+          <thead><tr>
+            <th>请求号</th><th>订单号</th><th>状态</th><th>绑定窗口</th>
+            <th>INFO</th><th>DEBUG</th><th>丢弃</th><th>操作</th>
+          </tr></thead>
+          <tbody id="reqBody"><tr><td colspan="8" class="muted">暂无请求</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>⑤ 落盘日志 <span id="logTitle" class="muted"></span></h2>
+      <div class="row" style="margin-bottom:10px">
+        <input type="text" id="reqIdInput" placeholder="输入请求号直接查询，如 req-xxxx" />
+        <button id="btnView" style="flex:0 0 auto">按请求号查看</button>
+        <button id="btnRefreshLog" class="secondary mini" style="flex:0 0 auto">刷新</button>
+      </div>
+      <pre id="logView" class="log">点击上方请求行，或输入请求号查看日志。</pre>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+let selectedReq = null;
+
+function toast(msg, isErr=false) {
+  const t = $("toast");
+  t.textContent = msg; t.className = "toast show" + (isErr ? " err" : "");
+  setTimeout(() => t.className = "toast", 3500);
+}
+
+async function api(path, opts={}) {
+  const resp = await fetch(path, {
+    headers: {"Content-Type": "application/json"}, ...opts,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    throw new Error(detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+const post = (path, body) => api(path, {method:"POST", body: body ? JSON.stringify(body) : undefined});
+
+// ------------------------------------------------------------ 窗口
+function renderWindow(data) {
+  const w = data.window;
+  const box = $("windowBox");
+  if (!w) {
+    box.innerHTML = '<span class="pill expired">无有效窗口</span>';
+    return;
+  }
+  const cls = w.active ? "active" : "expired";
+  const txt = w.active ? `有效 · 剩余 ${w.remaining_seconds}s` : "已到期";
+  box.innerHTML = `
+    <div class="kv">
+      <span class="k">状态</span><span><span class="pill ${cls}">${txt}</span></span>
+      <span class="k">窗口 ID</span><span><code>${w.window_id}</code></span>
+      <span class="k">目标订单</span><span>${w.order_id}</span>
+      <span class="k">到期时间</span><span>${new Date(w.expires_at*1000).toLocaleString()}</span>
+      <span class="k">备注</span><span>${w.reason || "-"}</span>
+    </div>`;
+}
+
+async function refreshWindow() {
+  try { renderWindow(await api("/api/window")); } catch (e) { /* 轮询静默 */ }
+}
+
+$("btnOpen").onclick = async () => {
+  try {
+    const body = {
+      order_id: $("orderId").value.trim(),
+      duration_seconds: Number($("duration").value),
+      reason: $("reason").value.trim(),
+    };
+    if (!body.order_id) return toast("请填写订单号", true);
+    const w = await post("/api/window", body);
+    toast(`窗口已开启：${w.window_id}，目标 ${w.order_id}`);
+    await refreshWindow();
+  } catch (e) { toast("开启失败：" + e.message, true); }
+};
+$("btnClose").onclick = async () => {
+  try { const r = await post("/api/window/close");
+    toast(r.closed ? `窗口 ${r.closed_window_id} 已关闭` : "当前没有有效窗口");
+    refreshWindow();
+  } catch (e) { toast("关闭失败：" + e.message, true); }
+};
+
+// ------------------------------------------------------------ 试跑
+function parseOrders() {
+  return $("batchOrders").value.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean);
+}
+$("btnBatch").onclick = async () => {
+  const ids = parseOrders();
+  if (!ids.length) return toast("请填写至少一个订单号", true);
+  try {
+    const r = await post("/api/settle/batch", {order_ids: ids, simulate_timeout: $("simTimeout").checked});
+    const ok = r.results.filter(x => x.request_id).length;
+    toast(`已并发发起 ${ok}/${ids.length} 笔结算`);
+    refreshRequests();
+  } catch (e) { toast("试跑失败：" + e.message, true); }
+};
+$("btnOne").onclick = async () => {
+  const ids = parseOrders();
+  if (!ids.length) return toast("请填写订单号", true);
+  try {
+    const r = await post("/api/settle", {order_id: ids[0], simulate_timeout: $("simTimeout").checked});
+    toast(`已发起单笔请求 ${r.request_id}`);
+    selectedReq = r.request_id;
+    refreshRequests();
+  } catch (e) { toast("试跑失败：" + e.message, true); }
+};
+
+// ------------------------------------------------------------ 请求列表
+function renderRequests(items) {
+  const tb = $("reqBody");
+  if (!items.length) { tb.innerHTML = '<tr><td colspan="8" class="muted">暂无请求</td></tr>'; return; }
+  tb.innerHTML = items.map(r => `
+    <tr data-rid="${r.request_id}" class="${r.request_id===selectedReq?'sel':''}">
+      <td><code>${r.request_id}</code></td>
+      <td>${r.order_id}</td>
+      <td class="status-${r.status}">${r.status}${r.paused ? " ⏸" : ""}</td>
+      <td>${r.bound_window_id ? `<code>${r.bound_window_id}</code>` : '<span class="muted">未绑定</span>'}</td>
+      <td>${r.info_written}</td>
+      <td>${r.debug_written ? "✓" : "—"}</td>
+      <td>${r.debug_dropped}</td>
+      <td>
+        ${r.paused
+          ? `<button class="mini" onclick="act('${r.request_id}','resume')">恢复</button>`
+          : `<button class="mini secondary" onclick="act('${r.request_id}','pause')">暂停</button>`}
+      </td>
+    </tr>`).join("");
+  tb.querySelectorAll("tr[data-rid]").forEach(tr => {
+    tr.onclick = () => { selectedReq = tr.dataset.rid; $("reqIdInput").value = selectedReq; viewLog(); };
+  });
+}
+async function refreshRequests() {
+  try { renderRequests((await api("/api/requests")).requests); } catch (e) {}
+}
+window.act = async (rid, action) => {
+  try { await post(`/api/requests/${rid}/${action}`); toast(`请求 ${rid} 已${action==="pause"?"暂停":"恢复"}`); refreshRequests(); }
+  catch (e) { toast("操作失败：" + e.message, true); }
+};
+
+// ------------------------------------------------------------ 日志管线
+async function refreshLogStats() {
+  try {
+    const s = await api("/api/logs/stats");
+    $("logStats").innerHTML = `
+      <div class="kv">
+        <span class="k">写入状态</span><span>${s.write_paused ? '<span class="pill expired">已暂停</span>' : '<span class="pill active">写入中</span>'}</span>
+        <span class="k">队列深度</span><span>${s.queue_depth} / ${s.queue_capacity}</span>
+        <span class="k">累计入队</span><span>${s.total_enqueued}</span>
+        <span class="k">累计落盘</span><span>${s.total_written}</span>
+        <span class="k">DEBUG 丢弃</span><span>${s.total_debug_dropped}</span>
+      </div>`;
+  } catch (e) {}
+}
+$("btnPauseLogs").onclick = async () => { try { await post("/api/logs/pause"); toast("日志写入已暂停，记录继续排队"); refreshLogStats(); } catch(e){toast(e.message,true);} };
+$("btnResumeLogs").onclick = async () => { try { await post("/api/logs/resume"); toast("日志写入已恢复，积压记录开始落盘"); refreshLogStats(); } catch(e){toast(e.message,true);} };
+
+// ------------------------------------------------------------ 日志查看
+function colorize(text) {
+  const esc = (s) => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+  return esc(text).split("\n").map(line => {
+    const m = line.match(/\b(INFO|DEBUG|WARNING|ERROR)\b/);
+    return m ? `<span class="lvl-${m[1]}">${line}</span>` : line;
+  }).join("\n");
+}
+async function viewLog() {
+  const rid = ($("reqIdInput").value || selectedReq || "").trim();
+  if (!rid) return;
+  selectedReq = rid;
+  try {
+    const r = await api(`/api/requests/${rid}/logs`);
+    $("logTitle").textContent = `— ${rid}（order=${r.meta.order_id}，文件 ${r.log_path}）`;
+    $("logView").innerHTML = r.content
+      ? colorize(r.content)
+      : '<span class="muted">该请求暂无落盘内容（可能仍在日志队列中等待写入）</span>';
+    refreshRequests();
+  } catch (e) {
+    $("logView").textContent = "查询失败：" + e.message;
+  }
+}
+$("btnView").onclick = viewLog;
+$("btnRefreshLog").onclick = viewLog;
+
+// ------------------------------------------------------------ 轮询与健康检查
+async function healthCheck() {
+  try {
+    const h = await api("/health");
+    const ok = h.settlement === "ok";
+    $("health").textContent = ok ? "链路正常" : "管理服务正常 · 结算服务不可达";
+    $("health").className = "pill " + (ok ? "active" : "expired");
+  } catch {
+    $("health").textContent = "管理服务异常";
+    $("health").className = "pill expired";
+  }
+}
+
+refreshWindow(); refreshRequests(); refreshLogStats(); healthCheck();
+setInterval(() => { refreshWindow(); refreshRequests(); refreshLogStats(); healthCheck(); }, 1000);
+setInterval(() => { if (selectedReq) viewLog(); }, 2000);
+</script>
+</body>
+</html>

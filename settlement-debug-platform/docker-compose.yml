@@ -1,0 +1,40 @@
+services:
+  settlement:
+    build:
+      context: .
+      dockerfile: Dockerfile.settlement
+    container_name: sdp-settlement
+    environment:
+      # 日志落盘目录（挂载到宿主机，容器重建后日志仍在）
+      LOG_DIR: /data/logs
+      SETTLE_WORKERS: "16"
+    volumes:
+      - ./data/logs:/data/logs
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  management:
+    build:
+      context: .
+      dockerfile: Dockerfile.management
+    container_name: sdp-management
+    depends_on:
+      settlement:
+        condition: service_healthy
+    environment:
+      # 容器网络内访问结算服务；管理服务本身不保存任何调试状态
+      SETTLEMENT_BASE: http://settlement:8000
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
